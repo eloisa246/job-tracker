@@ -79,7 +79,7 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 const PENDING_KEY = "eloisa-job-tracker-pending";
 const MIGRATED_KEY = "eloisa-job-tracker-cloud-migrated";
 const EMAIL_KEY = "eloisa-job-tracker-email";
-const PROGRESS = {Saved:0,Expired:0,Applied:1,Ghosted:2,Rejected:2,Withdrawn:2,Interviewing:3,Offer:4};
+const PROGRESS = {Saved:0,Expired:0,Archived:0,Applied:1,Ghosted:2,Rejected:2,Withdrawn:2,Interviewing:3,Offer:4};
 
 const emptySync = () => ({ version:1, updatedAt:null, jobs:{}, deletedIds:[] });
 
@@ -262,7 +262,9 @@ const SignInModal = ({onClose}) => {
   );
 };
 
-const STATUSES = ["Saved","Applied","Interviewing","Offer","Ghosted","Rejected","Withdrawn","Expired"];
+const STATUSES = ["Saved","Applied","Interviewing","Offer","Ghosted","Rejected","Withdrawn","Expired","Archived"];
+// Expired and archived jobs stay under their own tabs but are left out of "All".
+const HIDDEN_FROM_ALL = ["Expired","Archived"];
 
 const STATUS_CONFIG = {
   Saved:        { color:"#4B9EFF", bg:"#1a2d4a", border:"#2a4a7a", label:"Saved",        emoji:"📌" },
@@ -273,6 +275,7 @@ const STATUS_CONFIG = {
   Rejected:     { color:"#FF7B72", bg:"#2d1010", border:"#5a1a1a", label:"Rejected",      emoji:"✕"  },
   Withdrawn:    { color:"#94A3B8", bg:"#1a2030", border:"#2a3050", label:"Withdrawn",     emoji:"↩️" },
   Expired:      { color:"#6B7280", bg:"#16181d", border:"#2a2e38", label:"Expired",       emoji:"⌛" },
+  Archived:     { color:"#64748B", bg:"#13161c", border:"#262b35", label:"Archived",      emoji:"🗄️" },
 };
 
 const SORT_OPTIONS = [
@@ -284,7 +287,7 @@ const SORT_OPTIONS = [
   { key:"status",      label:"Status",    icon:"●" },
 ];
 
-const STATUS_ORDER = {Saved:0,Applied:1,Interviewing:2,Offer:3,Ghosted:4,Rejected:5,Withdrawn:6,Expired:7};
+const STATUS_ORDER = {Saved:0,Applied:1,Interviewing:2,Offer:3,Ghosted:4,Rejected:5,Withdrawn:6,Expired:7,Archived:8};
 
 // A blank closeDate is ambiguous on its own, so deadlineType carries the reason.
 // Only "date" may have a closeDate; every other value requires closeDate:"".
@@ -1556,7 +1559,7 @@ export default function App() {
   const activeCount = jobs.filter(j=>["Saved","Applied","Interviewing"].includes(j.status)).length;
 
   const filtered = sortJobs(jobs.filter(j=>{
-    const ms = filter==="All" || j.status===filter;
+    const ms = filter==="All" ? !HIDDEN_FROM_ALL.includes(j.status) : j.status===filter;
     const q  = search.toLowerCase();
     return ms && (!q || [j.title,j.org,j.location].some(f=>(f||"").toLowerCase().includes(q)));
   }));
@@ -1612,7 +1615,7 @@ export default function App() {
         <div style={{display:"flex",gap:6,overflowX:"auto",scrollbarWidth:"none",WebkitOverflowScrolling:"touch",paddingBottom:2}}>
           {["All",...STATUSES].map(s=>{
             const sc  = STATUS_CONFIG[s];
-            const cnt = s==="All" ? jobs.length : (counts[s]||0);
+            const cnt = s==="All" ? jobs.filter(j=>!HIDDEN_FROM_ALL.includes(j.status)).length : (counts[s]||0);
             const isActive = filter===s;
             return (
               <button key={s} onClick={()=>setFilter(s)} style={{
