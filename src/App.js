@@ -215,29 +215,28 @@ const reconcileCloud = async (localJobs, remote, userId) => {
 
 const SignInModal = ({onClose}) => {
   const [email,setEmail]=useState(()=>{ try{ return localStorage.getItem(EMAIL_KEY)||""; }catch{ return ""; } });
-  const [code,setCode]=useState("");
-  const [step,setStep]=useState("email");
+  const [password,setPassword]=useState("");
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState("");
 
-  const sendCode=async()=>{
+  // One button: signs in, or creates the account the first time.
+  const submit=async()=>{
     const address=email.trim();
-    if(!address) return;
+    if(!address || !password) return;
+    if(password.length<6){ setMessage("Use at least 6 characters."); return; }
     setBusy(true); setMessage("");
-    const {error}=await supabase.auth.signInWithOtp({email:address,options:{emailRedirectTo:window.location.origin}});
-    setBusy(false);
-    if(error){ setMessage(error.message); return; }
     try{ localStorage.setItem(EMAIL_KEY,address); }catch{}
-    setStep("code");
-  };
-  const verify=async()=>{
-    const token=code.replace(/\s+/g,"");
-    if(!token) return;
-    setBusy(true); setMessage("");
-    const {error}=await supabase.auth.verifyOtp({email:email.trim(),token,type:"email"});
+    const signIn=await supabase.auth.signInWithPassword({email:address,password});
+    if(!signIn.error){ setBusy(false); onClose(); return; }
+    if(!/invalid login credentials/i.test(signIn.error.message)){ setBusy(false); setMessage(signIn.error.message); return; }
+    const signUp=await supabase.auth.signUp({email:address,password});
     setBusy(false);
-    if(error){ setMessage(error.message); return; }
-    onClose();
+    if(signUp.error){
+      setMessage(/already registered|already exists/i.test(signUp.error.message)?"Wrong password for this email.":signUp.error.message);
+      return;
+    }
+    if(signUp.data.session){ onClose(); return; }
+    setMessage("Wrong password for this email.");
   };
 
   const input={background:"#0d1525",border:"1px solid rgba(255,255,255,0.12)",borderRadius:12,color:"#e2e8f0",
@@ -251,19 +250,12 @@ const SignInModal = ({onClose}) => {
       <div onClick={e=>e.stopPropagation()} style={{background:"#0b1324",border:"1px solid rgba(255,255,255,0.1)",
         borderRadius:18,padding:22,width:"100%",maxWidth:380,display:"flex",flexDirection:"column",gap:12}}>
         <div style={{fontSize:18,fontWeight:700}}>☁ Sync across devices</div>
-        {step==="email" ? <>
-          <div style={{fontSize:13,color:"#94a3b8"}}>Enter your email. We'll send you a sign-in link.</div>
-          <input type="email" autoComplete="email" value={email} onChange={e=>setEmail(e.target.value)}
-            onKeyDown={e=>e.key==="Enter"&&sendCode()} placeholder="you@example.com" style={input}/>
-          <button disabled={busy} onClick={sendCode} style={button}>{busy?"Sending…":"Email me a sign-in link"}</button>
-        </> : <>
-          <div style={{fontSize:13,color:"#94a3b8"}}>Check {email.trim()} and tap the sign-in link on this device. If the email shows a code instead, type it here.</div>
-          <input inputMode="numeric" autoComplete="one-time-code" value={code} onChange={e=>setCode(e.target.value)}
-            onKeyDown={e=>e.key==="Enter"&&verify()} placeholder="Code" style={{...input,letterSpacing:"0.3em",fontFamily:"'DM Mono',monospace"}}/>
-          <button disabled={busy} onClick={verify} style={button}>{busy?"Checking…":"Sign in"}</button>
-          <button onClick={()=>{ setStep("email"); setCode(""); setMessage(""); }} style={{background:"none",border:"none",
-            color:"#64748b",fontSize:12,cursor:"pointer"}}>Use a different email</button>
-        </>}
+        <div style={{fontSize:13,color:"#94a3b8"}}>First time: pick a password and it creates your account. After that, use the same email and password on every device.</div>
+        <input type="email" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)}
+          placeholder="Email" style={input}/>
+        <input type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)}
+          onKeyDown={e=>e.key==="Enter"&&submit()} placeholder="Password" style={input}/>
+        <button disabled={busy} onClick={submit} style={button}>{busy?"Signing in…":"Sign in"}</button>
         {message && <div style={{fontSize:12,color:"#FF7B72"}}>{message}</div>}
       </div>
     </div>
