@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import { createClient } from "@supabase/supabase-js";
 
 const CLAUDE_JOB_QUEUE = [
 { id:1700000001000, title:"Academic Program Specialist", org:"Hunter College (CUNY)", location:"New York, NY — in-person", salary:"$86,741–$94,909", postedDate:"", appliedDate:"2026-01-20", status:"Ghosted", linkType:"unverified", deadlineType:"not_published", url:"https://cuny.jobs/search/?q=31381&campus=hunter-college", requirements:"Manage day-to-day admin of alternative certification and teacher prep programs.\n\nRequired: Bachelor's + 4 years related experience.\nPreferred: nonprofit/higher ed experience, project management, Excel/data analysis.", notes:"Job ID 31381. Review began 12/08/2025. Applied 1/20. No response as of 4/21.", tuitionNote:"CUNY — full tuition waiver for graduate study (covers MPH at CUNY SPH)", scores:{ qualification:9, enjoyment:5, school:5, location:7, mph:4, mission:7 }, scoreRationale:{ qualification:"Exceeds all requirements — program ops, admin, records management, compliance reporting, and stakeholder coordination all map directly.", enjoyment:"Admin-heavy which is good, but includes participant-facing work and implicit supervisory language that cut against what she wants.", school:"Hunter College is almost certainly in-person; daily presence would be demanding alongside an evening MPH schedule.", location:"Ridgewood to Hunter (68th & Lex) is ~40 min on the M/E — workable but daily in-person commute adds up.", mph:"Teacher prep program admin is education equity work but doesn't build directly toward public health policy or evaluation.", mission:"CUNY serves underrepresented urban communities and teacher prep for underserved schools is genuinely equity-aligned." } },
@@ -66,11 +67,19 @@ const CLAUDE_JOB_QUEUE = [
 
 const STORAGE_KEY = "eloisa-jobs-v4";
 const LOCAL_UPDATED_KEY = "eloisa-job-tracker-local-updated-at";
-const SYNC_TOKEN_KEY = "eloisa-job-tracker-github-token";
 const SYNC_REPO = "eloisa246/job-tracker";
 const SYNC_PATH = "data/jobs-sync.json";
 const SYNC_RAW_URL = `https://raw.githubusercontent.com/${SYNC_REPO}/main/${SYNC_PATH}`;
-const SYNC_API_URL = `https://api.github.com/repos/${SYNC_REPO}/contents/${SYNC_PATH}`;
+
+// Cloud sync (email sign-in). The publishable key is safe in the browser:
+// row-level security limits every account to its own rows.
+const SUPABASE_URL = "https://ramkolonfpmoatbuuzpj.supabase.co";
+const SUPABASE_KEY = "sb_publishable_O3kGerbQmAkxhekb1nWaSA_WccrjqCk";
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+const PENDING_KEY = "eloisa-job-tracker-pending";
+const MIGRATED_KEY = "eloisa-job-tracker-cloud-migrated";
+const EMAIL_KEY = "eloisa-job-tracker-email";
+const PROGRESS = {Saved:0,Expired:0,Applied:1,Ghosted:2,Rejected:2,Withdrawn:2,Interviewing:3,Offer:4};
 
 const emptySync = () => ({ version:1, updatedAt:null, jobs:{}, deletedIds:[] });
 
@@ -125,37 +134,142 @@ const loadRemoteSync = async () => {
   return normalizeSync(await response.json());
 };
 
-const utf8ToBase64 = text => {
-  const bytes = new TextEncoder().encode(text);
-  let binary="";
-  bytes.forEach(byte=>{ binary+=String.fromCharCode(byte); });
-  return btoa(binary);
+const readPending = () => {
+  try{ const v=JSON.parse(localStorage.getItem(PENDING_KEY)||"{}"); return v&&typeof v==="object"&&!Array.isArray(v)?v:{}; }
+  catch{ return {}; }
 };
+const writePending = value => { try{ localStorage.setItem(PENDING_KEY,JSON.stringify(value)); }catch{} };
+const cacheJobs = list => { try{ localStorage.setItem(STORAGE_KEY,JSON.stringify(list)); }catch{} };
+const sameValue = (a,b) => JSON.stringify(a??null)===JSON.stringify(b??null);
 
-const saveRemoteSync = async (document, token) => {
-  const headers={
-    Accept:"application/vnd.github+json",
-    Authorization:`Bearer ${token}`,
-    "X-GitHub-Api-Version":"2022-11-28",
-  };
-  const current=await fetch(SYNC_API_URL,{headers,cache:"no-store"});
-  let sha;
-  if(current.ok) sha=(await current.json()).sha;
-  else if(current.status!==404) throw new Error(`Sync lookup failed (${current.status})`);
-
-  const body={
-    message:"Sync job tracker edits",
-    content:utf8ToBase64(`${JSON.stringify(document,null,2)}\n`),
-    ...(sha?{sha}:{}),
-  };
-  const saved=await fetch(SYNC_API_URL,{
-    method:"PUT",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify(body),
-  });
-  if(!saved.ok){
-    const detail=await saved.json().catch(()=>({}));
-    throw new Error(detail.message||`Sync save failed (${saved.status})`);
+// Brings the cloud copy up to date and returns the jobs to show.
+// - Edits made on this device while offline/signed out are uploaded first.
+// - The first time a device signs in, its local jobs are added, and its
+//   status wins where it is further along than the cloud copy.
+// - data/jobs-sync.json stays an inbox for new roles and assistant edits:
+//   only fields that changed in that file since the last import are applied,
+//   so it never undoes edits made in the app.
+const reconcileCloud = async (localJobs, remote, userId) => {
+  const {data:rows,error}=await supabase.from("jobs").select("id,data,source,deleted");
+  if(error) throw error;
+  const cloud=new Map(rows.map(row=>[row.id,row]));
+  const inbox=new Map();
+  if(remote){
+    for(const job of CLAUDE_JOB_QUEUE) inbox.set(String(job.id),{...job});
+    for(const [key,job] of Object.entries(remote.jobs||{})) inbox.set(key,{...(inbox.get(key)||{}),...job});
   }
+  const inboxDeleted=new Set(remote?(remote.deletedIds||[]).map(String):[]);
+  const pending=readPending();
+  let migrated=false;
+  try{ migrated=localStorage.getItem(MIGRATED_KEY)===userId; }catch{}
+  const changes=new Map();
+  const put=(id,patch)=>{
+    const current=cloud.get(id)||{id,data:null,source:inbox.get(id)||null,deleted:false};
+    const next={...current,...patch};
+    cloud.set(id,next);
+    changes.set(id,next);
+  };
+
+  for(const job of localJobs){
+    const id=String(job.id);
+    const row=cloud.get(id);
+    if(pending[id]==="save"){ put(id,{data:job,deleted:false}); continue; }
+    if(migrated || !remote) continue;
+    if(!row){ if(!inboxDeleted.has(id)) put(id,{data:job}); continue; }
+    if(row.deleted || !row.data) continue;
+    const ahead=(PROGRESS[job.status]??0)>(PROGRESS[row.data.status]??0) ||
+      (job.appliedDate && !row.data.appliedDate);
+    if(ahead) put(id,{data:{...row.data,...job}});
+  }
+  for(const [id,kind] of Object.entries(pending)){
+    if(kind==="delete" && cloud.get(id)?.data) put(id,{deleted:true});
+  }
+  for(const [id,job] of inbox){
+    const row=cloud.get(id);
+    if(!row){ if(!inboxDeleted.has(id)) put(id,{data:job,source:job}); continue; }
+    if(row.deleted || !row.data) continue;
+    if(!row.source){ put(id,{source:job}); continue; }
+    const changed={};
+    for(const key of Object.keys(job)){
+      if(key!=="id" && !sameValue(job[key],row.source[key]) && !sameValue(job[key],row.data[key])) changed[key]=job[key];
+    }
+    if(Object.keys(changed).length) put(id,{data:{...row.data,...changed},source:job});
+    else if(!sameValue(row.source,job)) put(id,{source:job});
+  }
+  for(const id of inboxDeleted){
+    const row=cloud.get(id);
+    if(row && !row.deleted && row.data) put(id,{deleted:true});
+  }
+
+  const payload=[...changes.values()].filter(row=>row.data).map(row=>({
+    user_id:userId,id:row.id,data:row.data,source:row.source??null,deleted:!!row.deleted,
+  }));
+  for(let i=0;i<payload.length;i+=100){
+    const {error:saveError}=await supabase.from("jobs").upsert(payload.slice(i,i+100),{onConflict:"user_id,id"});
+    if(saveError) throw saveError;
+  }
+  writePending({});
+  if(remote){ try{ localStorage.setItem(MIGRATED_KEY,userId); }catch{} }
+  return [...cloud.values()].filter(row=>!row.deleted && row.data).map(row=>row.data);
 };
+
+const SignInModal = ({onClose}) => {
+  const [email,setEmail]=useState(()=>{ try{ return localStorage.getItem(EMAIL_KEY)||""; }catch{ return ""; } });
+  const [code,setCode]=useState("");
+  const [step,setStep]=useState("email");
+  const [busy,setBusy]=useState(false);
+  const [message,setMessage]=useState("");
+
+  const sendCode=async()=>{
+    const address=email.trim();
+    if(!address) return;
+    setBusy(true); setMessage("");
+    const {error}=await supabase.auth.signInWithOtp({email:address,options:{emailRedirectTo:window.location.origin}});
+    setBusy(false);
+    if(error){ setMessage(error.message); return; }
+    try{ localStorage.setItem(EMAIL_KEY,address); }catch{}
+    setStep("code");
+  };
+  const verify=async()=>{
+    const token=code.replace(/\s+/g,"");
+    if(!token) return;
+    setBusy(true); setMessage("");
+    const {error}=await supabase.auth.verifyOtp({email:email.trim(),token,type:"email"});
+    setBusy(false);
+    if(error){ setMessage(error.message); return; }
+    onClose();
+  };
+
+  const input={background:"#0d1525",border:"1px solid rgba(255,255,255,0.12)",borderRadius:12,color:"#e2e8f0",
+    padding:"12px 14px",fontSize:15,width:"100%",outline:"none",fontFamily:"inherit"};
+  const button={background:"linear-gradient(135deg,#1a4a8a,#2a6aaa)",border:"1px solid rgba(75,158,255,0.3)",
+    color:"#dbeafe",borderRadius:12,padding:"12px 16px",cursor:busy?"wait":"pointer",fontSize:14,fontWeight:700,width:"100%"};
+
+  return (
+    <div onClick={onClose} style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.6)",zIndex:100,
+      display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:"#0b1324",border:"1px solid rgba(255,255,255,0.1)",
+        borderRadius:18,padding:22,width:"100%",maxWidth:380,display:"flex",flexDirection:"column",gap:12}}>
+        <div style={{fontSize:18,fontWeight:700}}>☁ Sync across devices</div>
+        {step==="email" ? <>
+          <div style={{fontSize:13,color:"#94a3b8"}}>Enter your email. We'll send you a sign-in link.</div>
+          <input type="email" autoComplete="email" value={email} onChange={e=>setEmail(e.target.value)}
+            onKeyDown={e=>e.key==="Enter"&&sendCode()} placeholder="you@example.com" style={input}/>
+          <button disabled={busy} onClick={sendCode} style={button}>{busy?"Sending…":"Email me a sign-in link"}</button>
+        </> : <>
+          <div style={{fontSize:13,color:"#94a3b8"}}>Check {email.trim()} and tap the sign-in link on this device. If the email shows a code instead, type it here.</div>
+          <input inputMode="numeric" autoComplete="one-time-code" value={code} onChange={e=>setCode(e.target.value)}
+            onKeyDown={e=>e.key==="Enter"&&verify()} placeholder="Code" style={{...input,letterSpacing:"0.3em",fontFamily:"'DM Mono',monospace"}}/>
+          <button disabled={busy} onClick={verify} style={button}>{busy?"Checking…":"Sign in"}</button>
+          <button onClick={()=>{ setStep("email"); setCode(""); setMessage(""); }} style={{background:"none",border:"none",
+            color:"#64748b",fontSize:12,cursor:"pointer"}}>Use a different email</button>
+        </>}
+        {message && <div style={{fontSize:12,color:"#FF7B72"}}>{message}</div>}
+      </div>
+    </div>
+  );
+};
+
 const STATUSES = ["Saved","Applied","Interviewing","Offer","Ghosted","Rejected","Withdrawn","Expired"];
 
 const STATUS_CONFIG = {
@@ -1272,17 +1386,23 @@ export default function App() {
   const [search, setSearch]       = useState("");
   const [sortKey, setSortKey]     = useState("closeDate");
   const [sortDir, setSortDir]     = useState("asc");
-  const [syncDoc, setSyncDoc]     = useState(emptySync());
+  const [session, setSession]     = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [signInOpen, setSignInOpen] = useState(false);
   const [syncState, setSyncState] = useState("loading");
+  const jobsRef = useRef([]);
+  const syncingRef = useRef(false);
+  const lastSyncRef = useRef(0);
+  const userId = session?.user?.id || null;
+  jobsRef.current = storedJobs;
 
   useEffect(()=>{
     if(loading) return;
     const expired = expireSavedJobs(storedJobs,today);
     if(!expired.some((job,index)=>job !== storedJobs[index])) return;
     setJobs(expired);
-    // This date-based housekeeping must not claim that this device has newer
-    // user edits or upload a whole snapshot over jobs added on another device.
-    try{ localStorage.setItem(STORAGE_KEY,JSON.stringify(expired)); }catch{}
+    // Date-based housekeeping stays on this device; every device derives it.
+    cacheJobs(expired);
   },[storedJobs,today,loading]);
 
   useEffect(()=>{
@@ -1298,6 +1418,12 @@ export default function App() {
   },[]);
 
   useEffect(()=>{
+    supabase.auth.getSession().then(({data})=>{ setSession(data.session); setAuthReady(true); });
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((_event,next)=>{ setSession(next); setAuthReady(true); });
+    return () => subscription.unsubscribe();
+  },[]);
+
+  useEffect(()=>{
     (async()=>{
       let stored=[];
       try {
@@ -1309,77 +1435,111 @@ export default function App() {
         const localTime=localUpdatedAt ? Date.parse(localUpdatedAt) : 0;
         const remoteWins=remoteTime>localTime;
         const merged=mergeJobSources(CLAUDE_JOB_QUEUE,stored,remote,remoteWins);
-        setSyncDoc(remote);
         setJobs(merged);
-        localStorage.setItem(STORAGE_KEY,JSON.stringify(merged));
+        cacheJobs(merged);
         if(remoteWins && remote.updatedAt) localStorage.setItem(LOCAL_UPDATED_KEY,remote.updatedAt);
-        setSyncState("synced");
       } catch(e){
         console.error(e);
         const merged=mergeJobSources(CLAUDE_JOB_QUEUE,stored,emptySync());
         setJobs(merged);
-        try{ localStorage.setItem(STORAGE_KEY,JSON.stringify(merged)); }catch{}
-        setSyncState("offline");
+        cacheJobs(merged);
       }
       setLoading(false);
     })();
   },[]);
 
-  const pushSnapshot = async (nextJobs,deletedIds=syncDoc.deletedIds||[]) => {
-    let token="";
-    try{ token=localStorage.getItem(SYNC_TOKEN_KEY)||""; }catch{}
-    if(!token){ setSyncState("setup"); return false; }
-    const document={
-      version:1,
-      updatedAt:new Date().toISOString(),
-      jobs:Object.fromEntries(nextJobs.map(job=>[String(job.id),job])),
-      deletedIds:[...new Set(deletedIds.map(String))],
-    };
-    setSyncState("saving");
+  const syncCloud = async () => {
+    if(!userId || syncingRef.current) return;
+    syncingRef.current=true;
+    lastSyncRef.current=Date.now();
+    setSyncState(state=>state==="synced"?state:"loading");
     try{
-      await saveRemoteSync(document,token);
-      setSyncDoc(document);
+      let remote=null;
+      try{ remote=await loadRemoteSync(); }catch(e){ console.error(e); }
+      const cloudJobs=await reconcileCloud(jobsRef.current,remote,userId);
+      setJobs(cloudJobs);
+      cacheJobs(cloudJobs);
       setSyncState("synced");
-      return true;
     }catch(error){
       console.error(error);
-      setSyncState("error");
-      return false;
+      setSyncState(navigator.onLine===false?"offline":"error");
+    }finally{
+      syncingRef.current=false;
     }
   };
+  const syncCloudRef = useRef(syncCloud);
+  syncCloudRef.current = syncCloud;
 
-  const persist = async (nextJobs,deletedIds=syncDoc.deletedIds||[]) => {
-    try{
-      localStorage.setItem(STORAGE_KEY,JSON.stringify(nextJobs));
-      localStorage.setItem(LOCAL_UPDATED_KEY,new Date().toISOString());
-    }catch{}
-    await pushSnapshot(nextJobs,deletedIds);
+  useEffect(()=>{
+    if(loading || !authReady) return;
+    if(!userId){ setSyncState("signedout"); return; }
+    syncCloudRef.current();
+    const channel=supabase.channel(`jobs-${userId}`)
+      .on("postgres_changes",{event:"*",schema:"public",table:"jobs",filter:`user_id=eq.${userId}`},payload=>{
+        const row=payload.new;
+        if(!row?.id || !row.data) return;
+        setJobs(prev=>{
+          const index=prev.findIndex(job=>String(job.id)===row.id);
+          let next;
+          if(row.deleted) next=index<0?prev:prev.filter((_,i)=>i!==index);
+          else if(index<0) next=[row.data,...prev];
+          else next=prev.map((job,i)=>i===index?row.data:job);
+          cacheJobs(next);
+          return next;
+        });
+      })
+      .subscribe();
+    const onVisible=()=>{
+      if(document.visibilityState==="visible" && Date.now()-lastSyncRef.current>15000) syncCloudRef.current();
+    };
+    document.addEventListener("visibilitychange",onVisible);
+    window.addEventListener("online",onVisible);
+    return () => {
+      supabase.removeChannel(channel);
+      document.removeEventListener("visibilitychange",onVisible);
+      window.removeEventListener("online",onVisible);
+    };
+  },[loading,authReady,userId]);
+
+  // changes: [{id, job, deleted}]
+  const persist = async (nextJobs,changes) => {
+    cacheJobs(nextJobs);
+    try{ localStorage.setItem(LOCAL_UPDATED_KEY,new Date().toISOString()); }catch{}
+    const markPending=()=>{
+      const pending=readPending();
+      for(const change of changes) pending[String(change.id)]=change.deleted?"delete":"save";
+      writePending(pending);
+    };
+    if(!userId){ markPending(); setSyncState("signedout"); return; }
+    setSyncState("saving");
+    const rows=changes.filter(change=>change.job).map(change=>({
+      user_id:userId,id:String(change.id),data:change.job,deleted:!!change.deleted,
+    }));
+    const {error}=await supabase.from("jobs").upsert(rows,{onConflict:"user_id,id"});
+    if(error){ console.error(error); markPending(); setSyncState(navigator.onLine===false?"offline":"error"); }
+    else setSyncState("synced");
   };
 
-  const syncNow = async () => {
-    let token="";
-    try{ token=localStorage.getItem(SYNC_TOKEN_KEY)||""; }catch{}
-    if(!token){
-      token=window.prompt(
-        "Paste a fine-grained GitHub token with Contents read/write access only to eloisa246/job-tracker. It stays in this browser and is never added to the tracker data."
-      )||"";
-      if(!token) return;
-      try{ localStorage.setItem(SYNC_TOKEN_KEY,token.trim()); }catch{}
+  const syncButton = async () => {
+    if(!userId){ setSignInOpen(true); return; }
+    if(syncState!=="synced"){ await syncCloud(); return; }
+    if(window.confirm(`Synced as ${session.user.email}.\n\nSign out on this device?`)){
+      await supabase.auth.signOut();
     }
-    await pushSnapshot(jobs);
   };
 
   const handleSave = async form => {
-    let u;
-    if(!form.id){ u=[{...form,id:Date.now()},...jobs]; }
-    else{ u=jobs.map(j=>j.id===form.id?form:j); if(sheet?.id===form.id) setSheet(form); }
-    setJobs(u); await persist(u); setEditModal(null);
+    let u, saved;
+    if(!form.id){ saved={...form,id:Date.now()}; u=[saved,...jobs]; }
+    else{ saved=form; u=jobs.map(j=>j.id===form.id?form:j); if(sheet?.id===form.id) setSheet(form); }
+    setJobs(u); setEditModal(null); await persist(u,[{id:saved.id,job:saved}]);
   };
 
   const handleDelete = async id => {
+    const job=jobs.find(j=>j.id===id);
     const u=jobs.filter(j=>j.id!==id);
-    const deleted=[...new Set([...(syncDoc.deletedIds||[]).map(String),String(id)])];
-    setJobs(u); await persist(u,deleted); setEditModal(null); setSheet(null);
+    setJobs(u); setEditModal(null); setSheet(null);
+    await persist(u,[{id,job,deleted:true}]);
   };
 
   const handleSort = key => {
@@ -1410,10 +1570,10 @@ export default function App() {
   }));
 
   const syncLabel={
-    loading:"Checking sync",
+    loading:"Syncing",
     synced:"Synced",
     saving:"Saving",
-    setup:"Set up sync",
+    signedout:"Sign in to sync",
     offline:"Offline",
     error:"Sync error",
   }[syncState]||"Sync";
@@ -1439,7 +1599,7 @@ export default function App() {
             </p>
           </div>
           <div style={{display:"flex",gap:7,alignItems:"center"}}>
-            <button onClick={syncNow} title="Save this browser's tracker edits to GitHub" style={{
+            <button onClick={syncButton} title={userId?`Synced as ${session.user.email}`:"Sign in with email to sync across devices"} style={{
               background:syncState==="synced"?"rgba(54,201,167,0.10)":"rgba(255,255,255,0.05)",
               border:`1px solid ${syncState==="synced"?"rgba(54,201,167,0.28)":"rgba(255,255,255,0.10)"}`,
               color:syncState==="synced"?"#36C9A7":syncState==="error"?"#FF7B72":"#94a3b8",
@@ -1522,6 +1682,7 @@ export default function App() {
 
       {sheet     && <Sheet     job={sheet}     onEdit={j=>{ setSheet(null); setEditModal({...j,...outreachContactsFor(j)}); }} onClose={()=>setSheet(null)} onResume={j=>setResumeModal(j)}/>}
       {editModal && <EditModal job={editModal} onClose={()=>setEditModal(null)} onSave={handleSave} onDelete={handleDelete}/>}
+      {signInOpen && <SignInModal onClose={()=>setSignInOpen(false)}/>}
       {resumeModal && <ResumeGenerator job={resumeModal} onClose={()=>setResumeModal(null)}/>}
     </div>
   );
